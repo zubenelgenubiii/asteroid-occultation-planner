@@ -1,16 +1,20 @@
-import csv  # this loads Python's built-in tool for saving data into spreadsheets.
-import math  # this loads math functions, like hypotenuse, to calculate speed.
-from datetime import datetime, timezone, timedelta  # this loads clock and calendar tools to find today's date.
-from zoneinfo import ZoneInfo  # this loads world timezone rules to convert UTC to local NZ time.
-from astroquery.jplhorizons import Horizons  # this loads the NASA JPL tool that fetches asteroid positions.
-from astropy.time import Time  # this loads astronomical time tools to read Julian Dates.
-import astropy.units as u  # this loads physical units (AU, km, arcsec) for safe unit conversions.
+import csv
+import math
+import logging
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from astroquery.jplhorizons import Horizons
+from astroquery.gaia import Gaia
+from astropy.coordinates import SkyCoord
+from astropy.time import Time
+import astropy.units as u
 
-auckland = {'lon': 174.7633, 'lat': -36.8485, 'elevation': 0.05}  # this sets your observing coordinates (East lon, lat, height in km).
-nz_tz = ZoneInfo("Pacific/Auckland")  # this sets your local New Zealand timezone.
+logging.getLogger('astroquery').setLevel(logging.WARNING)
+Gaia.ROW_LIMIT = 5000
 
-# this creates a dictionary pairing each asteroid's NASA ID number with its name.
-# make sure to use semicolons [;] to access minor planets, as per JPL formatting. 
+auckland = {'lon': 174.7633, 'lat': -36.8485, 'elevation': 0.05}
+nz_tz = ZoneInfo("Pacific/Auckland")
+
 targets = {
     '1;': 'Ceres',
     '2;': 'Pallas',
@@ -34,67 +38,104 @@ targets = {
     '6516;': 'Gruss'
 }
 
-min_altitude = 25.0      # this sets the minimum height (degrees) above the horizon for a clear view.
-min_elongation = 45.0    # this sets the minimum angle (degrees) away from the Sun to avoid twilight glare.
-ntp_uncertainty = 0.025  # this is your laptop's typical internet clock jitter (25 milliseconds).
+min_altitude = 25.0
+min_elongation = 45.0
+ntp_uncertainty = 0.025
+max_star_mag = 15.0
+max_sep_arcsec = 10.0  # flag approaches closer than 10 arcseconds
 
-# this automatically calculates tonight's UTC observing window.
-today_utc = datetime.now(timezone.utc).date()  # this grabs today's UTC date from your computer's clock.
-start_time = f"{today_utc} 08:00"  # this sets start time to 08:00 UTC (9:00 PM NZDT tonight).
-stop_time = f"{today_utc} 17:00"  # this sets end time to 17:00 UTC tomorrow (6:00 AM NZDT).
+today_utc = datetime.now(timezone.utc).date()
+start_time = f"{today_utc} 08:00"
+stop_time = f"{today_utc} 17:00"
 
-# this creates a list to hold your spreadsheet rows, starting with the column titles.
-csv_rows = [['ID', 'Name', 'Local_Time', 'Altitude_deg', 'Mag', 'Speed_km_s', 'NTP_Margin_m']]
+csv_rows = [[
+    'ID', 'Name', 'Local_Time', 'Altitude_deg', 'Ast_Mag',
+    'Speed_km_s', 'NTP_Margin_m', 'Gaia_ID', 'Star_Mag', 'Sep_arcsec'
+]]
 
-print(f"Scanning Auckland dark-sky targets ({start_time} to {stop_time} UTC)...\n")  # Prints a startup message.
+print(f"Scanning Auckland dark-sky targets ({start_time} to {stop_time} UTC)...\n")
 
-for ast_id, name in targets.items():  # this loops through each asteroid in your dictionary one by one.
-    obj = Horizons(  # this prepares a query to NASA JPL for this specific asteroid.
-        id=ast_id,  # this passes the asteroid's NASA ID number.
-        location=auckland,  # this passes your Auckland coordinates.
-        epochs={'start': start_time, 'stop': stop_time, 'step': '1h'}  # this asks for hourly positions across tonight.
+for ast_id, name in targets.items():
+    print(f"Scanning ({ast_id}) {name}...", end="\r")  # live progress indicator
+
+    obj = Horizons(
+        id=ast_id,
+        location=auckland,
+        epochs={'start': start_time, 'stop': stop_time, 'step': '5m'}  # 5-min steps to catch real events
+    )
+    eph = obj.ephemerides(quantities='1,3,4,9,20,23', skip_daylight=True)
+
+    # filter valid dark-sky rows first
+    dark_rows = [
+        r for r in eph
+        if r['EL'] >= min_altitude and r['elong'] >= min_elongation and str(r['V']) != '--'
+    ]
+    if not dark_rows:
+        continue
+
+    # 1. build the asteroid's path for tonight
+    ast_coords = SkyCoord(
+        ra=[r['RA'] for r in dark_rows] * u.deg,
+        dec=[r['DEC'] for r in dark_rows] * u.deg
     )
 
-    # this fetches the data table from NASA (3=Rates, 4=Az/El, 9=Mag, 20=Distance, 23=Elongation).
-    eph = obj.ephemerides(quantities='3,4,9,20,23', skip_daylight=True)  # this automatically skips daytime hours.
-    valid_rows = []  # this creates an empty list to store good observing hours for this asteroid.
-    
-    for row in eph:  # this loops through each hourly timestamp returned by NASA.
-        mag_str = str(row['V'])  # this converts the visual brightness value into plain text to check it safely.
-        
-        # this keeps only rows that are high enough, far enough from the Sun, and have a valid brightness.
-        if row['EL'] >= min_altitude and row['elong'] >= min_elongation and mag_str != '--':
-            t_utc = Time(row['datetime_jd'], format='jd', scale='utc')  # this reads NASA's Julian Date timestamp in UTC.
-            nzdt_str = t_utc.to_datetime(timezone=nz_tz).strftime('%Y-%b-%d %H:%M %Z')  # this converts UTC to local NZDT text.
+    # 2. query Gaia once for the whole path instead of 100+ times
+    center = SkyCoord(ra=ast_coords.ra.mean(), dec=ast_coords.dec.mean())
+    radius = ast_coords.separation(center).max() + (1 * u.arcmin)
 
-            ang_rate = math.hypot(row['RA_rate'], row['DEC_rate'])  # this combines RA and Dec movement into total sky speed (arcsec/hr).
-            ang_rate_rad_s = (ang_rate * u.arcsec / u.hour).to(u.rad / u.s).value  # this converts sky speed to radians per second.
-            distance_km = (row['delta'] * u.au).to(u.km).value  # this converts the asteroid's distance from AU to kilometres.
-            speed_km_s = ang_rate_rad_s * distance_km  # this multiplies angular speed by distance to get shadow speed in km/s.
-            ntp_margin_m = speed_km_s * ntp_uncertainty * 1000  # this calculates how many meters the shadow moves during 25 ms clock jitter.
+    try:
+        stars = Gaia.cone_search_async(center, radius=radius).get_results()
+        stars = stars[stars['phot_g_mean_mag'] < max_star_mag]
+    except Exception as e:
+        print(f"\n[Gaia busy for {name}, skipping: {e}]")
+        continue
 
-            mag_clean = f"{float(mag_str):.1f}"  # this formats the brightness number cleanly to 1 decimal place.
-            
-            valid_rows.append(  # this adds a neatly aligned text line to your display list.
-                f"  Local: {nzdt_str:<22} | "  # this prints local NZDT time padded to 22 spaces.
-                f"Alt: {row['EL']:>5.1f}° | "  # this prints altitude rounded to 1 decimal place.
-                f"Mag: {mag_clean:>4} | "  # this prints brightness aligned to 4 spaces.
-                f"Speed: {speed_km_s:>5.2f} km/s | "  # this prints shadow speed rounded to 2 decimal places.
-                f"NTP: ± {ntp_margin_m:>3.0f} m"  # this prints your NTP error margin in whole metres.
+    if len(stars) == 0:
+        continue
+
+    # 3. cross-match all 5-minute steps locally in milliseconds
+    star_coords = SkyCoord(ra=stars['ra'], dec=stars['dec'], unit=u.deg)
+    idx, sep2d, _ = ast_coords.match_to_catalog_sky(star_coords)
+
+    valid_rows = []
+    for i, row in enumerate(dark_rows):
+        sep_arcsec = sep2d[i].arcsec
+        if sep_arcsec <= max_sep_arcsec:
+            closest = stars[idx[i]]
+            gaia_id = closest['source_id']
+            star_mag = f"{closest['phot_g_mean_mag']:.1f}"
+
+            t_utc = Time(row['datetime_jd'], format='jd', scale='utc')
+            nzdt_str = t_utc.to_datetime(timezone=nz_tz).strftime('%Y-%b-%d %H:%M %Z')
+
+            ang_rate = math.hypot(row['RA_rate'], row['DEC_rate'])
+            ang_rate_rad_s = (ang_rate * u.arcsec / u.hour).to(u.rad / u.s).value
+            distance_km = (row['delta'] * u.au).to(u.km).value
+            speed_km_s = ang_rate_rad_s * distance_km
+            ntp_margin_m = speed_km_s * ntp_uncertainty * 1000
+            mag_clean = f"{float(row['V']):.1f}"
+
+            valid_rows.append(
+                f"  Local: {nzdt_str:<22} | "
+                f"Alt: {row['EL']:>5.1f}° | "
+                f"AstMag: {mag_clean:>4} | "
+                f"Star: {star_mag:>4} mag ({sep_arcsec:>4.1f}\" away) | "
+                f"NTP: ± {ntp_margin_m:>3.0f} m | "
+                f"Gaia ID: {gaia_id}"
             )
-            
-            # this saves this exact row's numbers into your spreadsheet list.
-            csv_rows.append([ast_id, name, nzdt_str, round(row['EL'], 1), mag_clean, round(speed_km_s, 2), round(ntp_margin_m)])
 
-    # this only prints the asteroid header if it actually has at least one observable window tonight.
-    if valid_rows:  # this checks if the list is not empty.
-        print(f"=== ({ast_id}) {name} ===")  # this prints the asteroid's ID and name as a title.
-        for line in valid_rows:  # this loops through each saved text line.
-            print(line)  # this prints the formatted row to the screen.
-        print()  # this prints a blank line for spacing before the next asteroid.
+            csv_rows.append([
+                ast_id, name, nzdt_str, round(row['EL'], 1), mag_clean,
+                round(speed_km_s, 2), round(ntp_margin_m), gaia_id, star_mag, round(sep_arcsec, 1)
+            ])
 
-# this writes all saved spreadsheet rows into a real CSV file at the very end.
-with open('observing_plan.csv', mode='w', newline='') as f:  # this creates (or overwrites) observing_plan.csv in your folder.
-    csv.writer(f).writerows(csv_rows)  # this dumps all rows from csv_rows into the file at once.
+    if valid_rows:
+        print(f"=== ({ast_id}) {name} ===                    ")
+        for line in valid_rows:
+            print(line)
+        print()
 
-print("Saved to observing_plan.csv!")  # this prints a final confirmation message.
+with open('observing_plan.csv', mode='w', newline='') as f:
+    csv.writer(f).writerows(csv_rows)
+
+print("Done! Saved to observing_plan.csv!                    ")
