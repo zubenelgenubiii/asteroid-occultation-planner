@@ -43,10 +43,10 @@ min_altitude = 25.0
 min_elongation = 45.0
 ntp_uncertainty = 0.025
 max_star_mag = 15.0
-max_sep_arcsec = 10.0  # Flag approaches closer than 10 arcseconds
+max_sep_arcsec = 10.0  # flag approaches closer than 10 arcseconds
 
 today_utc = datetime.now(timezone.utc).date()
-start_time = f"{today_utc} 08:00"
+start_time = f"{today_utc} 08:30"
 stop_time = f"{today_utc} 17:00"
 
 csv_rows = [[
@@ -66,7 +66,7 @@ for ast_id, name in targets.items():
     )
     eph = obj.ephemerides(quantities='1,3,4,9,20,23', skip_daylight=True)
 
-    # Filter valid dark-sky rows first
+    # filter valid dark-sky rows first
     dark_rows = [
         r for r in eph
         if r['EL'] >= min_altitude and r['elong'] >= min_elongation and str(r['V']) != '--'
@@ -74,13 +74,13 @@ for ast_id, name in targets.items():
     if not dark_rows:
         continue
 
-    # 1. Build the asteroid's path for tonight
+    # 1. build the asteroid's path for tonight
     ast_coords = SkyCoord(
         ra=[r['RA'] for r in dark_rows] * u.deg,
         dec=[r['DEC'] for r in dark_rows] * u.deg
     )
 
-    # 2. Query Gaia ONCE for the whole path instead of 100+ times
+    # 2. query Gaia ONCE for the whole path instead of 100+ times
     center = SkyCoord(ra=ast_coords.ra.mean(), dec=ast_coords.dec.mean())
     radius = ast_coords.separation(center).max() + (1 * u.arcmin)
 
@@ -94,7 +94,7 @@ for ast_id, name in targets.items():
     if len(stars) == 0:
         continue
 
-    # 3. Cross-match all 5-minute steps locally in milliseconds
+    # 3. cross-match all 5-minute steps locally in milliseconds
     star_coords = SkyCoord(ra=stars['ra'], dec=stars['dec'], unit=u.deg)
     idx, sep2d, _ = ast_coords.match_to_catalog_sky(star_coords)
 
